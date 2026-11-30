@@ -33,7 +33,7 @@ namespace rfnm {
     private:
         rfnm_api_failcode rx_dqbuf_multi(uint32_t timeout_us, bool first = false);
         void rx_qbuf_multi();
-        rfnm_api_failcode align_channels(bool initial);
+        rfnm_api_failcode align_channels(bool initial, uint32_t timeout_us = 100000);
         uint64_t ticks_of_samples(uint64_t samples);
         uint64_t pending_head_stamp_ext(uint32_t channel);
 

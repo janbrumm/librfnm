@@ -2,8 +2,19 @@
 #include "../core/timebase.h"
 #include <librfnm/rfnm_fw_api.h>
 #include <spdlog/spdlog.h>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 
 using namespace rfnm;
+
+namespace {
+constexpr uint32_t RX_STARTUP_PHASE_TIMEOUT_US = 2000000;
+
+bool rx_startup_would_block(rfnm_api_failcode ret) {
+    return ret == RFNM_API_DQBUF_NO_DATA || ret == RFNM_API_TIMEOUT;
+}
+}
 
 MSDLL rx_stream::rx_stream(device &rfnm, uint8_t ch_ids) : dev(rfnm) {
     // iterate the full channel space: get_rx_channel_count() counts available channels,
@@ -77,7 +88,7 @@ uint64_t rx_stream::pending_head_stamp_ext(uint32_t channel) {
 // across channels wins, channels behind it consume-and-drop their leading samples.
 // Used for the stream start (initial=true, seeds t0) and for every gap resync (the
 // timeline position jumps to the truth instead of pretending continuity).
-rfnm_api_failcode rx_stream::align_channels(bool initial) {
+rfnm_api_failcode rx_stream::align_channels(bool initial, uint32_t timeout_us) {
     rfnm_api_failcode ret = RFNM_API_OK;
 
     if (!timing_valid) {
@@ -85,17 +96,35 @@ rfnm_api_failcode rx_stream::align_channels(bool initial) {
         return ret;
     }
 
-    for (int pass = 0; pass < 16; pass++) {
+    // Initial alignment is bounded by elapsed time, not by packet count: small
+    // partial packets or a larger valid head skew can require more than 16 reads.
+    // Keep the existing 16-pass policy for resynchronization during read().
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
+    for (uint32_t pass = 0; initial || pass < 16; pass++) {
+        uint32_t wait_us = 100000;
+        if (initial) {
+            const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) {
+                spdlog::error("RX initial alignment timed out after {} us ({} passes, {} channels)",
+                    timeout_us, pass, channels.size());
+                return RFNM_API_TIMEOUT;
+            }
+            wait_us = (uint32_t)std::min<int64_t>(left, wait_us);
+        }
+        bool retry = false;
         // every channel needs data on hand to compare stamps
         for (uint32_t channel : channels) {
             if (!pending_rx_buf[channel] || !samples_left[channel]) {
-                ret = rx_dqbuf_multi(100000);
+                ret = rx_dqbuf_multi(wait_us);
                 if (ret) {
-                    return ret;
+                    if (!initial || !rx_startup_would_block(ret)) return ret;
+                    retry = true;
                 }
                 break;
             }
         }
+        if (retry) continue;
 
         uint64_t anchor = 0;
         for (uint32_t channel : channels) {
@@ -216,6 +245,7 @@ MSDLL rfnm_api_failcode rx_stream::align_to_tick(uint64_t tick, uint32_t timeout
 
 MSDLL rfnm_api_failcode rx_stream::start() {
     rfnm_api_failcode ret = RFNM_API_OK;
+    const char *phase = "worker start";
 
     // starting rx worker without any channels streaming will cause errors
     if (channels.size() == 0) return ret;
@@ -223,7 +253,8 @@ MSDLL rfnm_api_failcode rx_stream::start() {
     // idempotent: this object already streams (also keeps rx_stream_count balanced)
     if (stream_active) return ret;
 
-    dev.rx_work_start();
+    ret = dev.rx_work_start();
+    if (ret) return ret;
     stream_active = true;
 
     uint16_t apply_mask = 0;
@@ -242,25 +273,40 @@ MSDLL rfnm_api_failcode rx_stream::start() {
     }
 
     // flush old junk before streaming new data
+    phase = "pre-start flush";
     ret = dev.rx_flush(20000, chan_mask);
     if (ret) goto error;
 
     // start ADCs
+    phase = "channel enable";
     ret = dev.apply(apply_mask);
     if (ret) goto error;
 
-    // work around stale buffer firmware bug by discarding first few buffers
-    rx_dqbuf_multi(500000, true);
-    rx_qbuf_multi();
-    rx_dqbuf_multi(100000, true);
-    rx_qbuf_multi();
-    rx_dqbuf_multi(50000, true);
-    rx_qbuf_multi();
+    // Retain the existing startup drain, but never hide terminal transport errors.
+    phase = "startup drain";
+    for (uint32_t wait_us : {500000u, 100000u, 50000u}) {
+        ret = rx_dqbuf_multi(wait_us, true);
+        rx_qbuf_multi();
+        if (ret && !rx_startup_would_block(ret)) goto error;
+    }
 
-    // First sample can sometimes take a while to come, so fetch it here before normal streaming
-    ret = rx_dqbuf_multi(50000, true);
+    // Preserve data already fetched for one channel while waiting for the others.
+    // A transient no-data result must not turn a healthy two-channel ramp into a
+    // permanent start failure; hard errors still terminate immediately.
+    phase = "first data";
+    {
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::microseconds(RX_STARTUP_PHASE_TIMEOUT_US);
+        do {
+            const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) { ret = RFNM_API_TIMEOUT; break; }
+            ret = rx_dqbuf_multi((uint32_t)std::min<int64_t>(left, 100000), true);
+        } while (rx_startup_would_block(ret));
+    }
     if (ret) goto error;
 
+    phase = "timing anchor";
     // the stream ack is live after the apply: R, tick rate and epoch for the exact
     // stamp-derived timeline (timestamps + gap handling). Without it (pathological),
     // fall back to the legacy counted clock.
@@ -275,13 +321,23 @@ MSDLL rfnm_api_failcode rx_stream::start() {
     if (dev.get_hwinfo()->clock.samp_rate > 0)
         ns_fallback = 1e9 / dev.get_hwinfo()->clock.samp_rate;
 
-    ret = align_channels(true);
+    phase = "timestamp alignment";
+    ret = align_channels(true, RX_STARTUP_PHASE_TIMEOUT_US);
     if (ret) goto error;
 
 error:
     if (ret) {
-        dev.rx_work_stop();
-        stream_active = false;
+        spdlog::error("RX startup failed during {}: {}", phase, device::failcode_to_string(ret));
+        for (uint32_t channel : channels) {
+            const auto *b = pending_rx_buf[channel];
+            spdlog::error("RX startup channel {}: {} buffered samples, packet cc {}, tick {}",
+                channel, samples_left[channel], b ? b->usb_cc : 0, b ? b->phytimer : 0);
+        }
+        // stop() disables this stream's RF channels, flushes its queues and returns
+        // held buffers. Merely stopping workers leaves those channels active and
+        // makes destruction a no-op once stream_active has been cleared.
+        const rfnm_api_failcode cleanup = stop();
+        if (cleanup) spdlog::warn("RX startup cleanup failed: {}", device::failcode_to_string(cleanup));
     }
 
     return ret;
