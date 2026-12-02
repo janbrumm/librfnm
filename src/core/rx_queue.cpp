@@ -8,6 +8,7 @@
 #include <spdlog/spdlog.h>
 
 #include "impl.h"
+#include "rx_metadata_trace.h"
 
 using namespace rfnm;
 
@@ -51,6 +52,16 @@ void device::impl::dqbuf_overwrite_cc_locked(uint8_t adc_id) {
     }
 
     rx_s.in_mutex.unlock();
+
+    if (rx_metadata_trace::enabled()) {
+        auto e = rx_metadata_trace::packet("reorder_adopt", -1,
+            queue_size ? rx_s.out[adc_id].top() : nullptr);
+        e.adc_id = adc_id;
+        e.usb_cc = rx_s.usb_cc[adc_id];
+        e.expected_cc = old_cc;
+        e.timing_epoch = dev_status.rx_epoch;
+        rx_metadata_trace::emit(e);
+    }
 
     if (rx_s.usb_cc[adc_id] > old_cc) {
         rx_s.usb_cc_dropped[adc_id] += (rx_s.usb_cc[adc_id] - old_cc);
@@ -104,6 +115,12 @@ int device::impl::dqbuf_is_cc_continuous(uint8_t adc_id, int acquire_lock) {
         // never anchor on a stale generation: cull old-epoch leftovers first (they would
         // otherwise count toward - or win - the anchor and hijack the fresh session)
         while (queue_size > 0 && (uint8_t)RFNM_STREAM_FLAG_EPOCH(buf->rx_flags) != cur_epoch) {
+            if (rx_metadata_trace::enabled()) {
+                auto e = rx_metadata_trace::packet("epoch_drop", -1, buf, buf->elem_cnt);
+                e.expected_cc = rx_s.usb_cc[adc_id];
+                e.timing_epoch = dev_status.rx_epoch;
+                rx_metadata_trace::emit(e);
+            }
             std::lock_guard<std::mutex> lockGuard(rx_s.in_mutex);
             rx_s.out[adc_id].pop();
             rx_s.in.push(buf);
@@ -227,6 +244,13 @@ int device::impl::dqbuf_is_cc_continuous(uint8_t adc_id, int acquire_lock) {
         if (buf->usb_cc < rx_s.usb_cc[adc_id] || far_newer) {
 
             uint64_t usb_cc = buf->usb_cc;
+            if (rx_metadata_trace::enabled()) {
+                auto e = rx_metadata_trace::packet(far_newer ? "reorder_far_drop" : "reorder_stale_drop",
+                    -1, buf, buf->elem_cnt);
+                e.expected_cc = rx_s.usb_cc[adc_id];
+                e.timing_epoch = dev_status.rx_epoch;
+                rx_metadata_trace::emit(e);
+            }
             if (debug_knob().rx) {
                 spdlog::info("DISCARD adc {} buf_cc {} expected_cc {} qsize {}", adc_id, usb_cc, rx_s.usb_cc[adc_id], queue_size);
             }
@@ -485,6 +509,14 @@ rfnm_api_failcode device::impl::rx_dqbuf(struct rx_buf** buf, uint8_t ch_ids, ui
         }
     }
 
+    if (rx_metadata_trace::enabled()) {
+        auto e = rx_metadata_trace::packet("ordered", -1, lb, lb->elem_cnt);
+        e.expected_cc = rx_s.usb_cc[required_adc_id];
+        e.timing_epoch = dev_status.rx_epoch;
+        e.head_tick = ses.rx_ext[required_adc_id].extend_near(lb->phytimer);
+        e.end_tick = e.head_tick + tick_ratio{ dev_status.rx_r_shift }.samples_to_ticks(lb->elem_cnt);
+        rx_metadata_trace::emit(e);
+    }
     return RFNM_API_OK;
 }
 

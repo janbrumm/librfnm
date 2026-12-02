@@ -1,5 +1,6 @@
 #include <librfnm/rx_stream.h>
 #include "../core/timebase.h"
+#include "../core/rx_metadata_trace.h"
 #include <librfnm/rfnm_fw_api.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -108,6 +109,11 @@ rfnm_api_failcode rx_stream::align_channels(bool initial, uint32_t timeout_us) {
             if (left <= 0) {
                 spdlog::error("RX initial alignment timed out after {} us ({} passes, {} channels)",
                     timeout_us, pass, channels.size());
+                if (rx_metadata_trace::enabled()) {
+                    rx_metadata_trace::event e;
+                    e.stage = "align_timeout"; e.pass = pass; e.result = RFNM_API_TIMEOUT;
+                    rx_metadata_trace::emit(e);
+                }
                 return RFNM_API_TIMEOUT;
             }
             wait_us = (uint32_t)std::min<int64_t>(left, wait_us);
@@ -120,6 +126,11 @@ rfnm_api_failcode rx_stream::align_channels(bool initial, uint32_t timeout_us) {
                 if (ret) {
                     if (!initial || !rx_startup_would_block(ret)) return ret;
                     retry = true;
+                    if (rx_metadata_trace::enabled()) {
+                        rx_metadata_trace::event e;
+                        e.stage = "align_wait"; e.pass = pass; e.result = ret;
+                        rx_metadata_trace::emit(e);
+                    }
                 }
                 break;
             }
@@ -138,6 +149,20 @@ rfnm_api_failcode rx_stream::align_channels(bool initial, uint32_t timeout_us) {
         for (uint32_t channel : channels) {
             uint64_t st = pending_head_stamp_ext(channel);
             uint64_t behind_ticks = anchor - st;
+            if (rx_metadata_trace::enabled()) {
+                const uint64_t skip = behind_ticks ? muldiv_u64(behind_ticks, timing.r_den, 0, timing.r_num) : 0;
+                const char *action = skip >= samples_left[channel] ? "align_drop" :
+                    skip ? "align_trim" : "align_keep";
+                auto e = rx_metadata_trace::packet(action, (int)channel,
+                    pending_rx_buf[channel], samples_left[channel]);
+                e.result = initial ? 1 : 0;
+                e.pass = pass; e.head_tick = st;
+                e.end_tick = st + ticks_of_samples(samples_left[channel]);
+                e.anchor_tick = anchor; e.skip_samples = skip;
+                e.r_num = timing.r_num; e.r_den = timing.r_den;
+                e.timing_epoch = timing.epoch; e.tick_hz = timing.tick_hz;
+                rx_metadata_trace::emit(e);
+            }
             if (!behind_ticks) {
                 continue;
             }
@@ -157,6 +182,7 @@ rfnm_api_failcode rx_stream::align_channels(bool initial, uint32_t timeout_us) {
         }
 
         if (aligned) {
+            rx_metadata_trace::marker(initial ? "initial_aligned" : "resync_aligned");
             if (initial) {
                 t0_ext = anchor;
                 pos_samples = 0;
@@ -253,8 +279,13 @@ MSDLL rfnm_api_failcode rx_stream::start() {
     // idempotent: this object already streams (also keeps rx_stream_count balanced)
     if (stream_active) return ret;
 
+    rx_metadata_trace::marker("start");
     ret = dev.rx_work_start();
-    if (ret) return ret;
+    if (ret) {
+        rx_metadata_trace::marker("worker_start_failed", ret);
+        rx_metadata_trace::dump("worker_start_failed");
+        return ret;
+    }
     stream_active = true;
 
     uint16_t apply_mask = 0;
@@ -321,6 +352,13 @@ MSDLL rfnm_api_failcode rx_stream::start() {
     if (dev.get_hwinfo()->clock.samp_rate > 0)
         ns_fallback = 1e9 / dev.get_hwinfo()->clock.samp_rate;
 
+    if (rx_metadata_trace::enabled()) {
+        rx_metadata_trace::event e;
+        e.stage = "timing"; e.result = timing_valid ? 1 : 0;
+        e.head_tick = timing.t0_ext; e.r_num = timing.r_num; e.r_den = timing.r_den;
+        e.timing_epoch = timing.epoch; e.tick_hz = timing.tick_hz;
+        rx_metadata_trace::emit(e);
+    }
     phase = "timestamp alignment";
     ret = align_channels(true, RX_STARTUP_PHASE_TIMEOUT_US);
     if (ret) goto error;
@@ -336,6 +374,7 @@ error:
         // stop() disables this stream's RF channels, flushes its queues and returns
         // held buffers. Merely stopping workers leaves those channels active and
         // makes destruction a no-op once stream_active has been cleared.
+        rx_metadata_trace::marker("startup_failed", ret);
         const rfnm_api_failcode cleanup = stop();
         if (cleanup) spdlog::warn("RX startup cleanup failed: {}", device::failcode_to_string(cleanup));
     }
@@ -365,6 +404,8 @@ MSDLL rfnm_api_failcode rx_stream::stop() {
     // flush buffers
     dev.rx_flush(0, chan_mask);
     rx_qbuf_multi();
+    rx_metadata_trace::marker("stopped", ret);
+    rx_metadata_trace::dump("stopped");
 
     return ret;
 }

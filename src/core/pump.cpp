@@ -15,6 +15,7 @@
 
 #include "impl.h"
 #include "pack.h"
+#include "rx_metadata_trace.h"
 
 using namespace rfnm;
 
@@ -130,6 +131,9 @@ bool device::impl::rx_deliver(worker_ctx &c, struct rx_buf *buf) {
 #endif
         return false;
     }
+
+    if (rx_metadata_trace::enabled())
+        rx_metadata_trace::emit(rx_metadata_trace::packet("arrival", -1, lrxbuf, lrxbuf->elem_cnt));
 
     if (lrxbuf->fmt == RFNM_PACKET_FMT_CS16) {
         // local transport: the kernel already unpacked 12->16, only the output
